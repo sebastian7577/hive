@@ -10,7 +10,7 @@
 
 ## v1.1.1
 
-User actions submit once. Pause and resume set the requested state explicitly. User changes restart Xray only when its client configuration changes.
+Adding, pausing, resuming and deleting users updates VLESS through the local Xray API and verifies the live user list. The panel refreshes the affected row and ignores repeated submissions with the same request ID. Existing installations of the earlier v1.1.1 build should run the updater again.
 
 ## Why Hive
 

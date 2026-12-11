@@ -701,6 +701,23 @@ fwd_path = '/usr/local/etc/xray/fwd.json'
 with open(cfg_path) as f:
     cfg = json.load(f)
 inbounds = cfg.setdefault('inbounds', [])
+api = cfg.get('api', {})
+listeners = [ib for ib in inbounds if ib.get('tag') == api.get('tag')]
+if (len(listeners) == 1 and listeners[0].get('listen') == '127.0.0.1'
+        and listeners[0].get('port') == 10085 and api.get('tag') and
+        all(rule.get('inboundTag') == [api['tag']] for rule in cfg.get('routing', {}).get('rules', [])
+            if rule.get('outboundTag') == api['tag'])):
+    services = api.setdefault('services', [])
+    if 'HandlerService' not in services:
+        services.append('HandlerService')
+    tags = {ib.get('tag') for ib in inbounds}
+    for ib in inbounds:
+        if ib.get('protocol') == 'vless' and not ib.get('tag'):
+            tag = 'hive-vless-' + str(ib['port'])
+            while tag in tags:
+                tag += '-v'
+            tags.add(tag)
+            ib['tag'] = tag
 keep = [ib for ib in inbounds if not (ib.get('protocol') == 'dokodemo-door' and str(ib.get('tag', '')).startswith('fwd-'))]
 fwd = json.load(open(fwd_path)) if os.path.exists(fwd_path) else []
 for r in fwd:
