@@ -8,6 +8,10 @@
 
 ---
 
+## v1.1.2
+
+The Limit panel now applies explicit pause and resume requests, ignores repeated toggle requests and reports service failures. Node actions update the affected part of the page, and the quota and per-node traffic counters refresh together. Both panels display v1.1.2.
+
 ## v1.1.1
 
 Adding, pausing, resuming and deleting users updates VLESS through the local Xray API and verifies the live user list. The panel refreshes the affected row and ignores repeated submissions with the same request ID. Existing installations of the earlier v1.1.1 build should run the updater again.

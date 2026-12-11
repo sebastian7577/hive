@@ -100,7 +100,7 @@ def _run(cmd):
 HELPER_SOCK = "/run/limit-helper.sock"
 
 
-def _priv(**req):
+def _priv_reply(**req):
     """Call the privileged root helper (systemctl / ufw / iptables). Returns dict."""
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -117,6 +117,23 @@ def _priv(**req):
         return json.loads(data.decode().strip() or "{}")
     except Exception as e:
         return {"ok": False, "err": str(e)}
+
+
+class ApplyError(Exception):
+    pass
+
+
+def _priv(**req):
+    reply = _priv_reply(**req)
+    if not reply.get("ok"):
+        app.logger.error("Limit helper failed: %s %s %s", req.get("op"), req.get("action"), req.get("unit"))
+        raise ApplyError("服务配置未通过检查，请联系管理员查看日志")
+    if req.get("op") == "systemctl" and req["action"] in ("start", "restart", "disable"):
+        state = _run(["systemctl", "is-active", req["unit"]]).stdout.strip()
+        allowed = ("inactive", "unknown") if req["action"] == "disable" else ("active",)
+        if state not in allowed:
+            raise ApplyError("服务状态异常，请联系管理员查看日志")
+    return reply
 
 
 def gen_reality_keys():
@@ -712,7 +729,10 @@ def _collect_once():
     except Exception:
         applied = ""
     if _sig(ts) != applied:
-        apply_all(ts)
+        with _lock():
+            current = load_tenants()
+            if _sig(current) != applied:
+                apply_all(current)
 
 
 # Background loop: every 5s re-read the live counters, update per-tenant usage
@@ -843,12 +863,13 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
 <div class="topbar">
   <div class="brand"><span class="logo"></span> limit · {{ t.name }}</div>
   <div style="display:flex;align-items:center;gap:12px;">
-    <span class="tag mono">v1.0.4</span>
+    <span class="tag mono">{{ version }}</span>
     <a class="logout-link" href="{{ P }}/logout">退出登录</a>
   </div>
 </div>
 <div class="wrap">
 
+  <span hidden id="op-result" data-ok="{{ 1 if flash_ok else 0 }}">{{ flash_msg or '' }}</span>
   <div class="panel" id="quota-panel">
     <div class="panel-head">
       <span>流量（总配额）</span>
@@ -871,7 +892,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
     <table>
       <tr><th>名称</th><th>端口</th><th>安全 · 网络</th><th>SNI</th><th>流量</th><th>状态</th><th>操作</th></tr>
       {% for n in t.vless %}
-      <tr class="{{ 'paused' if (not n.enabled or t.exhausted) else '' }}">
+      <tr data-node="{{ n.port }}" class="{{ 'paused' if (not n.enabled or t.exhausted) else '' }}">
         <td><span class="mono" style="font-weight:600;">{{ n.remark or ('vless' ~ n.port) }}</span></td>
         <td class="mono">{{ n.port }}</td>
         <td>{{ ('REALITY' if n.security=='reality' else ('TLS' if n.security=='tls' else '无')) }} · {{ n.network|upper }}</td>
@@ -884,7 +905,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
             <button type="button" class="btn-sm-reset" data-l="{{ n.link|e }}" onclick="showQR(this.getAttribute('data-l'),'{{ (n.remark or ('vless' ~ n.port))|e }}')">二维码</button>
             <button type="button" class="btn-sm-reset" onclick="copyYaml('vless','{{ n.port }}')">导出YAML</button>
             <button type="button" class="btn-sm-reset" onclick="openSetSecret('vless','{{ n.port }}','{{ n.uuid }}')">uuid</button>
-            <button type="button" class="btn-sm{{ '-resume' if (not n.enabled or t.exhausted) else '-warn' }}" onclick="postToggle('{{ P }}/toggle/vless/{{ n.port }}')">{{ '恢复' if (not n.enabled or t.exhausted) else '暂停' }}</button>
+            <button type="button" class="btn-sm{{ '-resume' if (not n.enabled or t.exhausted) else '-warn' }}" data-enabled="{{ 1 if n.enabled else 0 }}" onclick="postToggle(this,'{{ P }}/toggle/vless/{{ n.port }}')">{{ '恢复' if (not n.enabled or t.exhausted) else '暂停' }}</button>
             <form method="post" action="{{ P }}/del/vless/{{ n.port }}" style="margin:0;" data-confirm="确定删除该节点？"><button type="submit" class="btn-sm-danger">删除</button></form>
           </div>
         </td>
@@ -904,7 +925,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
     <table>
       <tr><th>名称</th><th>端口</th><th>安全 · 网络</th><th>SNI</th><th>流量</th><th>状态</th><th>操作</th></tr>
       {% for h in t.hy2 %}
-      <tr class="{{ 'paused' if (not h.enabled or t.exhausted) else '' }}">
+      <tr data-node="{{ h.id }}" class="{{ 'paused' if (not h.enabled or t.exhausted) else '' }}">
         <td><span class="mono" style="font-weight:600;">{{ h.name or ('hy2' ~ h.port) }}</span></td>
         <td class="mono">{{ h.port }}</td>
         <td>TLS · UDP</td>
@@ -917,7 +938,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
             <button type="button" class="btn-sm-reset" data-l="{{ h.link|e }}" onclick="showQR(this.getAttribute('data-l'),'{{ (h.name or ('hy2' ~ h.port))|e }}')">二维码</button>
             <button type="button" class="btn-sm-reset" onclick="copyYaml('hy2','{{ h.id }}')">导出YAML</button>
             <button type="button" class="btn-sm-reset" onclick="openSetSecret('hy2','{{ h.id }}','{{ h.password }}')">密码</button>
-            <button type="button" class="btn-sm{{ '-resume' if (not h.enabled or t.exhausted) else '-warn' }}" onclick="postToggle('{{ P }}/toggle/hy2/{{ h.id }}')">{{ '恢复' if (not h.enabled or t.exhausted) else '暂停' }}</button>
+            <button type="button" class="btn-sm{{ '-resume' if (not h.enabled or t.exhausted) else '-warn' }}" data-enabled="{{ 1 if h.enabled else 0 }}" onclick="postToggle(this,'{{ P }}/toggle/hy2/{{ h.id }}')">{{ '恢复' if (not h.enabled or t.exhausted) else '暂停' }}</button>
             <form method="post" action="{{ P }}/del/hy2/{{ h.id }}" style="margin:0;" data-confirm="确定删除该节点？"><button type="submit" class="btn-sm-danger">删除</button></form>
           </div>
         </td>
@@ -937,7 +958,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
     <table>
       <tr><th>名称</th><th>本机端口</th><th>目标</th><th>协议</th><th>流量</th><th>状态</th><th>操作</th></tr>
       {% for f in t.fwd %}
-      <tr class="{{ 'paused' if (not f.enabled or t.exhausted) else '' }}">
+      <tr data-node="{{ f.id }}" class="{{ 'paused' if (not f.enabled or t.exhausted) else '' }}">
         <td><span class="mono" style="font-weight:600;">{{ f.name or ('fwd' ~ f.listen_port) }}</span></td>
         <td class="mono">{{ f.listen_port }}</td>
         <td class="mono" style="font-size:11.5px;">{{ f.target_ip }}:{{ f.target_port }}</td>
@@ -946,7 +967,7 @@ DASH_TPL = r"""<!doctype html><html><head><meta charset="utf-8">
         <td>{% if f.enabled and not t.exhausted %}<span class="tag status-run">运行中</span>{% else %}<span class="tag status-pause">已暂停</span>{% endif %}</td>
         <td>
           <div class="row-actions">
-            <button type="button" class="btn-sm{{ '-resume' if (not f.enabled or t.exhausted) else '-warn' }}" onclick="postToggle('{{ P }}/toggle/fwd/{{ f.id }}')">{{ '恢复' if (not f.enabled or t.exhausted) else '暂停' }}</button>
+            <button type="button" class="btn-sm{{ '-resume' if (not f.enabled or t.exhausted) else '-warn' }}" data-enabled="{{ 1 if f.enabled else 0 }}" onclick="postToggle(this,'{{ P }}/toggle/fwd/{{ f.id }}')">{{ '恢复' if (not f.enabled or t.exhausted) else '暂停' }}</button>
             <form method="post" action="{{ P }}/del/fwd/{{ f.id }}" style="margin:0;" data-confirm="确定删除该中转？"><button type="submit" class="btn-sm-danger">删除</button></form>
           </div>
         </td>
@@ -1111,15 +1132,39 @@ function openSetSecret(kind,key,val){
   document.getElementById('ssForm').setAttribute('action', P + '/setsecret/' + kind + '/' + key);
   openModal('secretModal');
 }
-function postToggle(url){
-  fetch(url,{method:'POST',credentials:'same-origin'}).then(function(r){return r.json()}).then(function(d){
-    if(d && d.ok){ showToast(d.msg || '操作成功'); setTimeout(function(){ location.reload(); }, 700); }
-    else { alert((d && d.msg) || '操作失败'); }
-  }).catch(function(){ showToast('网络错误', false); });
+async function postToggle(button,url){
+  if(button.disabled) return;
+  button.disabled=true;
+  try {
+    const bytes=crypto.getRandomValues(new Uint8Array(16));
+    const id=Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
+    const r=await fetch(url,{method:'POST',body:new URLSearchParams({enabled:button.dataset.enabled==='1'?'0':'1',request_id:id})});
+    const d=await r.json();
+    if(!r.ok || !d.ok) throw Error(d.msg || '操作失败');
+    const row=button.closest('tr'), tag=row.querySelector('.status-run,.status-pause');
+    row.classList.toggle('paused',!d.enabled);
+    tag.className='tag '+(d.enabled?'status-run':'status-pause');
+    tag.textContent=d.enabled?'运行中':'已暂停';
+    button.dataset.enabled=d.enabled?'1':'0';
+    button.className=d.enabled?'btn-sm-warn':'btn-sm-resume';
+    button.textContent=d.enabled?'暂停':'恢复';
+    showToast(d.msg);
+  } catch(e){showToast(e.message || '请刷新核对状态',false)}
+  finally {button.disabled=false}
 }
 function pollTraffic(){
   fetch(P + '/traffic').then(function(r){return r.json()}).then(function(d){
     var u=document.getElementById('q-used'); if(!u){return;}
+    if(!d.rows) return;
+    for(const [kind,rows] of Object.entries(d.rows)){
+      for(const row of document.querySelectorAll('#'+kind+'-panel tr[data-node]')){
+        const values=rows[row.dataset.node];
+        if(values){
+          row.querySelector('.traffic-up').textContent='↑ '+values[0];
+          row.querySelector('.traffic-down').textContent='↓ '+values[1];
+        }
+      }
+    }
     u.textContent=d.used_h;
     document.getElementById('q-quota').textContent=d.quota_h;
     document.getElementById('q-pct').textContent=d.pct;
@@ -1128,9 +1173,29 @@ function pollTraffic(){
 }
 setInterval(pollTraffic,5000);
 {% if flash_msg %}showToast({{ flash_msg | tojson }}, {{ 'true' if flash_ok else 'false' }});{% endif %}
-document.addEventListener('submit',function(e){
+document.addEventListener('submit',async function(e){
   var f=e.target;
-  if(f && f.getAttribute && f.getAttribute('data-confirm')){ if(!confirm(f.getAttribute('data-confirm'))){ e.preventDefault(); } }
+  if(!f.matches('form[method="post"]')) return;
+  e.preventDefault();
+  if(f.dataset.busy || (f.dataset.confirm && !confirm(f.dataset.confirm))) return;
+  f.dataset.busy='1';
+  const submit=f.querySelector('[type=submit]');
+  if(submit) submit.disabled=true;
+  try {
+    const r=await fetch(f.action,{method:'POST',headers:{'X-Limit-Panel':'1'},body:new FormData(f)});
+    if(!r.ok){const d=await r.json(); throw Error(d.msg || '操作失败')}
+    const dom=new DOMParser().parseFromString(await r.text(),'text/html');
+    const result=dom.querySelector('#op-result');
+    if(!result) throw Error('请刷新并重新登录');
+    if(result.dataset.ok!=='1') throw Error(result.textContent);
+    const parts=new URL(f.action).pathname.split('/');
+    const kind=parts[3];
+    const panel=kind+'-panel';
+    document.getElementById(panel).replaceWith(dom.getElementById(panel));
+    const modal=f.closest('.modal-backdrop'); if(modal) closeModal(modal.id);
+    showToast(result.textContent); pollTraffic();
+  } catch(err){showToast(err.message || '请刷新核对状态',false)}
+  finally{delete f.dataset.busy;if(submit)submit.disabled=false}
 },true);
 </script>
 </body></html>"""
@@ -1156,7 +1221,12 @@ def index(pt):
     q = int(t.get("quota_bytes", 0) or 0)
     pct = (min(100, int(used * 100 / q)) if q else 0)
     flash_msg, flash_ok = _take_flash()
-    return render_template_string(DASH_TPL, css=BASE_CSS, t=t, P="/" + pt,
+    try:
+        with open(os.path.join(BASE, "VERSION"), encoding="ascii") as version_file:
+            version = version_file.read(64).strip()
+    except OSError:
+        version = "版本未知"
+    return render_template_string(DASH_TPL, version=version, css=BASE_CSS, t=t, P="/" + pt,
                                   used_h=human(used), quota_h=human(q), pct=pct, sites=SITES,
                                   qrlib=QRLIB, human=human, flash_msg=flash_msg, flash_ok=flash_ok)
 
@@ -1200,7 +1270,9 @@ def traffic(pt):
         return jsonify({"used_h": "-", "quota_h": "-", "pct": 0}), 403
     used = int(t.get("used_up", 0)) + int(t.get("used_down", 0))
     q = int(t.get("quota_bytes", 0) or 0)
-    return jsonify({"used_h": human(used), "quota_h": human(q),
+    rows = {kind: {str(n[key]): [human(n.get("used_up", 0)), human(n.get("used_down", 0))]
+                   for n in t.get(kind, [])} for kind, key in (("vless","port"),("hy2","id"),("fwd","id"))}
+    return jsonify({"rows":rows, "used_h": human(used), "quota_h": human(q),
                     "pct": (min(100, int(used * 100 / q)) if q else 0)})
 
 
@@ -1210,13 +1282,30 @@ def _mutate(tid, fn):
         t = next((x for x in ts if x.get("id") == tid), None)
         if t is None:
             return None
+        import copy
+        original = copy.deepcopy(ts)
         fn(t)
-        save_tenants(ts)
+        if ts != original:
+            try:
+                if _sig(ts) != _sig(original):
+                    apply_all(ts)
+                save_tenants(ts)
+            except Exception as err:
+                app.logger.exception("Could not apply tenant change")
+                try:
+                    apply_all(original)
+                except Exception:
+                    app.logger.exception("Could not restore tenant services")
+                raise ApplyError("操作失败，请核对节点和服务状态") from err
         return t
 
 
-def _apply():
-    apply_all(load_tenants())
+@app.errorhandler(ApplyError)
+def apply_failed(error):
+    if "/toggle/" in request.path or request.headers.get("X-Limit-Panel"):
+        return jsonify(ok=False, msg=str(error)), 503
+    _set_flash(str(error), False)
+    return redirect("/%s/" % request.view_args["pt"])
 
 
 @app.route("/<pt>/toggle/<kind>/<key>", methods=["POST"])
@@ -1226,14 +1315,30 @@ def toggle(pt, kind, key):
         return jsonify({"ok": False, "msg": "未登录"}), 403
     if t.get("exhausted"):
         return jsonify({"ok": False, "msg": "流量包已耗尽，服务已停用"})
+    target = request.form.get("enabled")
+    rid = request.form.get("request_id", "")
+    if target not in ("0", "1") or not re.fullmatch(r"[a-f0-9]{32}", rid):
+        return jsonify(ok=False, msg="请刷新面板后重试"), 400
+    wanted = target == "1"
     def fn(x):
-        n = _find_node(x, kind, key)
-        if n is not None:
-            n["enabled"] = not n.get("enabled", True)
-    res = _mutate(t["id"], fn); _apply()
-    n = _find_node(res, kind, key) if res else None
-    running = bool(n.get("enabled", True)) if n else False
-    return jsonify({"ok": True, "msg": "已恢复" if running else "已暂停"})
+        node = _find_node(x, kind, key)
+        if node is None:
+            raise LookupError()
+        if x.get("exhausted") or not x.get("enabled", True):
+            raise ApplyError("租户已停用")
+        recent = x.setdefault("toggle_requests", [])
+        if rid not in recent:
+            node["enabled"] = wanted
+            recent.append(rid)
+            del recent[:-256]
+    try:
+        updated = _mutate(t["id"], fn)
+    except LookupError:
+        updated = None
+    if updated is None:
+        return jsonify(ok=False, msg="节点不存在"), 404
+    enabled = _find_node(updated, kind, key).get("enabled", True)
+    return jsonify(ok=True, enabled=enabled, msg="已恢复" if enabled else "已暂停")
 
 
 @app.route("/<pt>/del/<kind>/<key>", methods=["POST"])
@@ -1262,7 +1367,7 @@ def del_node(pt, kind, key):
                 if f["id"] == key:
                     _retire(f)
                     x["fwd"].remove(f)
-    _mutate(t["id"], fn); _apply()
+    _mutate(t["id"], fn)
     _set_flash("已删除")
     return redirect("/%s/" % pt)
 
@@ -1293,7 +1398,6 @@ def add_vless(pt):
         node["reality_public"] = pub
         node["short_id"] = secrets.token_hex(8)
     _mutate(t["id"], lambda x: x.setdefault("vless", []).append(node))
-    _apply()
     _set_flash("节点已添加")
     return redirect("/%s/" % pt)
 
@@ -1330,7 +1434,6 @@ def add_hy2(pt):
             "secret": secrets.token_hex(16), "password": uuid.uuid4().hex, "enabled": True,
             "last_up": 0, "last_down": 0, "used_up": 0, "used_down": 0}
     _mutate(t["id"], lambda x: x.setdefault("hy2", []).append(node))
-    _apply()
     _set_flash("节点已添加")
     return redirect("/%s/" % pt)
 
@@ -1355,7 +1458,6 @@ def add_fwd(pt):
             "tcp": True, "udp": True, "enabled": True,
             "last_up": 0, "last_down": 0, "used_up": 0, "used_down": 0}
     _mutate(t["id"], lambda x: x.setdefault("fwd", []).append(rule))
-    _apply()
     _set_flash("中转已添加")
     return redirect("/%s/" % pt)
 
@@ -1375,7 +1477,7 @@ def set_secret(pt, kind, key):
                 n["uuid"] = val
             elif kind == "hy2":
                 n["password"] = val
-        _mutate(t["id"], fn); _apply()
+        _mutate(t["id"], fn)
     _set_flash("已修改")
     return redirect("/%s/" % pt)
 

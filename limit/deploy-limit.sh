@@ -38,6 +38,7 @@ chown limitpanel:hysteria "$BASE/hysteria" "$BASE/hysteria/conf.d"
 chmod 2750 "$BASE/hysteria" "$BASE/hysteria/conf.d"
 
 echo "[*] app files"
+install -m 0644 "$SCRIPT_DIR/VERSION" "$BASE/VERSION"
 cp "$SCRIPT_DIR/app.py" "$BASE/app.py"
 cp "$SCRIPT_DIR/traffic_store.py" "$BASE/traffic_store.py"
 cp "$SCRIPT_DIR/base.css" "$BASE/base.css"
