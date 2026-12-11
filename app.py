@@ -769,7 +769,7 @@ PANEL_HTML = r"""
   <div class="brand"><span class="logo"></span> admin</div>
   <div style="display:flex;align-items:center;gap:12px;">
     <button type="button" class="theme-btn" id="themeBtn" onclick="toggleTheme()" title="切换日夜主题">☾</button>
-    <span class="tag mono" title="版本">v1.1.0</span>
+    <span class="tag mono" title="版本">v1.1.1</span>
     <a class="logout-link" href="javascript:void(0)" onclick="openPwModal()">修改密码</a>
     <a class="logout-link" href="{{ url_for('panel.logout') }}">退出登录</a>
   </div>
@@ -1086,6 +1086,7 @@ PANEL_HTML = r"""
             <button type="button" class="btn-sm" onclick="exportUserLink('{{ c.id }}')" title="复制标准分享链接（vless:// / hysteria2://）">复制链接</button>
             <button type="button" class="btn-sm" onclick="showUserQR('{{ c.id }}','{{ c.label|e }}')" title="显示节点二维码">二维码</button>
             <form class="async-form" method="post" action="{{ url_for('panel.user_toggle', name=c.id) }}" style="margin:0;">
+              <input type="hidden" name="disabled" value="{{ '0' if c.status == 'paused' else '1' }}">
               {% if c.status == 'paused' %}
                 <button type="submit" class="btn-sm-resume">恢复</button>
               {% else %}
@@ -1732,47 +1733,28 @@ function closeOpenModal(){
   var m = document.querySelector('.modal-backdrop.open');
   if (m) m.classList.remove('open');
 }
-function asyncPost(form){
-  var action = form.getAttribute('action') || form.action;
+async function asyncPost(form){
+  if (form.classList.contains('busy')) return;
   form.classList.add('busy');
-  function doTry(triesLeft){
-    fetch(action, { method: 'POST', credentials: 'same-origin', body: new FormData(form) })
-      .then(function(resp){
-        if (!resp.ok) {
-          form.classList.remove('busy');
-          if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
-            showToastErr('网关中断(' + resp.status + ')：操作可能已生效，请刷新页面确认');
-          } else {
-            showToastErr('请求失败（状态 ' + resp.status + '），请重试');
-          }
-          return;
-        }
-        resp.json().then(function(d){
-          form.classList.remove('busy');
-          closeOpenModal();
-          if (!d || d.ok === false) {
-            showToastErr((d && d.msg) || '操作失败');
-            if (d && d.html) updatePanel(d);
-            return;
-          }
-          updatePanel(d);
-          showToast((d && d.msg) || '操作成功', true);
-        }).catch(function(){
-          if (triesLeft > 0) { setTimeout(function(){ doTry(triesLeft - 1); }, 600); return; }
-          form.classList.remove('busy'); showToastErr('响应解析失败，请重试');
-        });
-      })
-      .catch(function(){
-        form.classList.remove('busy');
-        if (triesLeft > 0) { setTimeout(function(){ doTry(triesLeft - 1); }, 600); return; }
-        showToastErr('连接失败，操作未执行，请检查网络后重试');
-      });
+  try {
+    const response = await fetch(form.action, {
+      method: 'POST', credentials: 'same-origin', body: new FormData(form)
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    closeOpenModal();
+    updatePanel(data);
+    if (data.ok) showToast(data.msg || '操作成功', true);
+    else showToastErr(data.msg || '操作失败');
+  } catch (error) {
+    showToastErr('未能确认操作结果，请刷新页面核对状态。');
+  } finally {
+    form.classList.remove('busy');
   }
-  doTry(1);
 }
 document.addEventListener('submit', function(e){
   var form = e.target;
-  if (!form || form.classList && !form.classList.contains('async-form')) return;
+  if (e.defaultPrevented || !form.classList.contains('async-form')) return;
   if (form.dataset.confirm && !confirm(form.dataset.confirm)) { e.preventDefault(); return; }
   e.preventDefault();
   asyncPost(form);
@@ -2336,6 +2318,7 @@ def user_flow_raw(user, inbound):
 
 def rebuild_xray_from_users(cfg, users):
     """按 users.json 重建每个 vless 入站的 clients 列表（来源 truth=users）。"""
+    changed = False
     for _, ib in real_node_inbounds(cfg.get("inbounds", [])):
         port = ib.get("port")
         clients = []
@@ -2346,8 +2329,11 @@ def rebuild_xray_from_users(cfg, users):
                 continue
             clients.append({"id": u.get("uuid"), "email": u.get("name"),
                             "flow": user_flow_raw(u, ib)})
-        ib.setdefault("settings", {})["clients"] = clients
-    return cfg
+        settings = ib.setdefault("settings", {})
+        if settings.get("clients") != clients:
+            settings["clients"] = clients
+            changed = True
+    return changed
 
 def rebuild_hy2_users(nodes, users):
     """重建每个 hy2 节点的 users 列表（来源 truth=users）。返回（内容）变化的节点。"""
@@ -2391,14 +2377,14 @@ def _apply_user_change(users):
     save_users(data)
     with open(CONFIG_PATH) as f:
         cfg = json.load(f)
-    rebuild_xray_from_users(cfg, users)
     main_err = None
-    ok, err = write_config_and_restart(cfg)
-    if not ok:
-        main_err = "xray 重启失败：%s" % err
+    if rebuild_xray_from_users(cfg, users):
+        ok, err = write_config_and_restart(cfg)
+        if not ok:
+            main_err = "xray 重启失败：%s" % err
     nodes = load_hy2_nodes()
     touched = rebuild_hy2_users(nodes, users)
-    if nodes:
+    if touched:
         save_hy2_nodes(nodes)
     for h in touched:
         ok2, err2 = apply_hy2_node(h)
@@ -2407,7 +2393,7 @@ def _apply_user_change(users):
                 main_err = "Hysteria2 节点 %s 服务重启失败：%s" % (h.get("name") or h.get("id"), err2)
             else:
                 main_err += "；%s 服务重启失败：%s" % (h.get("name") or h.get("id"), err2)
-    return ok, main_err
+    return main_err is None, main_err
 
 def _prune_user_bindings(users, proto, node):
     changed = False
@@ -3304,7 +3290,10 @@ def user_toggle(name):
         rec = next((u for u in users if u.get("name") == name), None)
         if rec is None:
             raise RuntimeError("未找到用户 %s" % name)
-        paused = not rec.get("disabled")
+        target = request.form.get("disabled")
+        if target not in (None, "0", "1"):
+            return _panel_state("无效的用户状态", False)
+        paused = (not rec.get("disabled")) if target is None else target == "1"
         rec["disabled"] = paused
         ok, err = _apply_user_change(users)
         state = "已在全部节点暂停" if paused else "已在全部节点恢复"

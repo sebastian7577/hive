@@ -8,6 +8,10 @@
 
 ---
 
+## v1.1.1
+
+User actions submit once. Pause and resume set the requested state explicitly. User changes restart Xray only when its client configuration changes.
+
 ## Why Hive
 
 General-purpose panels (3x-ui, Marzban) are **single-admin** or **shared-core multi-user**: every admin/client lives inside one Xray process and one config. Hive is built for the **reseller / multi-tenant** use case: split one server into **many tenants that cannot see each other**, each with its **own panel URL, its own proxy processes, and a total traffic quota**.
