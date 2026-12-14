@@ -46,9 +46,8 @@ chown limitpanel:limitpanel "$BASE/app.py" "$BASE/traffic_store.py" "$BASE/base.
 chmod 640 "$BASE/app.py" "$BASE/traffic_store.py" "$BASE/base.css"
 
 echo "[*] privileged helper"
-cp "$SCRIPT_DIR/limit-helper.py" "$BASE/limit-helper.py"
-chown root:root "$BASE/limit-helper.py"
-chmod 755 "$BASE/limit-helper.py"
+install -d -m 755 /usr/local/libexec/hive
+install -m 755 "$SCRIPT_DIR/limit-helper.py" /usr/local/libexec/hive/limit-helper.py
 
 echo "[*] secret key"
 if [ ! -f "$BASE/secret_key" ]; then openssl rand -hex 32 > "$BASE/secret_key"; fi
@@ -123,19 +122,20 @@ if [ "$FRESH" -eq 1 ]; then
     echo "[*] fresh install: limit master switch defaults to OFF"
     echo "1" > "$BASE/.paused"
     chmod 644 "$BASE/.paused" 2>/dev/null || true
-    systemctl disable limit-viewer >/dev/null 2>&1 || true
-    systemctl stop limit-viewer >/dev/null 2>&1 || true
-elif [ -f "$BASE/.paused" ]; then
-    echo "[*] limit is paused (.paused present): keeping services stopped"
-    systemctl stop limit-viewer >/dev/null 2>&1 || true
+fi
+if [ -e "$BASE/.paused" ]; then
+    systemctl disable --now limit-viewer
+    mapfile -t instances < <(systemctl list-unit-files 'limit-xray@*' 'limit-hysteria@*' --state=enabled --no-legend --plain | awk '{print $1}')
+    if (( ${#instances[@]} )); then systemctl disable --now "${instances[@]}"; fi
+    systemctl stop 'limit-xray@*.service' 'limit-hysteria@*.service'
+    python3 -I /usr/local/libexec/hive/limit-helper.py clear
 else
-    systemctl enable --now limit-viewer >/dev/null 2>&1 || true
+    systemctl enable limit-viewer
     systemctl restart limit-viewer
 fi
-sleep 2
-
-echo "[*] firewall: open limit panel port (public)"
-ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+if [ "$FRESH" -eq 1 ]; then
+    ufw allow "${PORT}/tcp"
+fi
 
 echo "[*] tighten main panel perms (defense in depth)"
 chmod 700 /opt/xray-viewer 2>/dev/null || true

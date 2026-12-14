@@ -343,35 +343,69 @@ def _limit_view():
 
 _limit_state_cache = {"t": 0.0, "on": False}
 
-def _limit_hy2_units():
-    """当前已加载的 limit-hysteria@*.service 实例名列表。"""
-    try:
-        r = subprocess.run(["systemctl", "list-units", "--all", "--type=service",
-                            "--no-legend", "--plain", "limit-hysteria@*"],
-                           capture_output=True, text=True, timeout=10)
-        out = []
-        for line in (r.stdout or "").splitlines():
-            u = line.split()[0].strip() if line.split() else ""
-            if u.startswith("limit-hysteria@") and u.endswith(".service"):
-                out.append(u)
-        return out
-    except Exception:
-        return []
+def _limit_ctl(*args):
+    return subprocess.run(["systemctl", *args], check=True, text=True,
+                          capture_output=True, timeout=25).stdout
 
-def _limit_xray_units():
-    """当前已加载的 limit-xray@*.service 实例名列表（每租户一个）。"""
-    try:
-        r = subprocess.run(["systemctl", "list-units", "--all", "--type=service",
-                            "--no-legend", "--plain", "limit-xray@*"],
-                           capture_output=True, text=True, timeout=10)
-        out = []
-        for line in (r.stdout or "").splitlines():
-            u = line.split()[0].strip() if line.split() else ""
-            if u.startswith("limit-xray@") and u.endswith(".service"):
-                out.append(u)
-        return out
-    except Exception:
-        return []
+
+def _pause_limit():
+    # The directory is owned by limitpanel. Never follow a symlink as root.
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(LIMIT_PAUSED_FILE), delete=False) as f:
+        f.write(b"1")
+    os.replace(f.name, LIMIT_PAUSED_FILE)
+    _limit_ctl("disable", "--now", "limit-viewer.service")
+    patterns = ("limit-xray@*.service", "limit-hysteria@*.service")
+    units = set()
+    for cmd in ("list-units", "list-unit-files"):
+        args = ["--all"] if cmd == "list-units" else ["--state=enabled,enabled-runtime"]
+        for row in _limit_ctl(cmd, "--no-legend", "--plain", *args, *patterns).splitlines():
+            name = row.split()[0] if row.split() else ""
+            if re.fullmatch(r"limit-(xray|hysteria)@[A-Za-z0-9._@-]+\.service", name):
+                units.add(name)
+    if units:
+        _limit_ctl("disable", "--now", *sorted(units))
+    subprocess.run(["/usr/bin/python3", "-I", "/usr/local/libexec/hive/limit-helper.py",
+                    "clear"], check=True, timeout=20)
+    for name in ["limit-viewer.service", *units]:
+        if _limit_ctl("show", "-p", "ActiveState", "--value", name).strip() not in ("inactive", "failed"):
+            raise RuntimeError("Limit stop failed")
+        if _limit_ctl("show", "-p", "UnitFileState", "--value", name).strip().startswith("enabled"):
+            raise RuntimeError("Limit disable failed")
+
+
+def _switch_limit(on):
+    import fcntl
+    with open("/run/hive-limit-switch.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not on:
+            _pause_limit()
+            return
+        if _limit_on() and not os.path.exists(LIMIT_PAUSED_FILE):
+            _limit_ctl("enable", "limit-viewer")
+            _limit_ctl("is-active", "--quiet", "limit-viewer")
+            return
+        try:
+            _limit_ctl("start", "limit-helper")
+            for path in ("/opt/limit/data/.runtime-ready", LIMIT_PAUSED_FILE):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            _limit_ctl("enable", "limit-viewer")
+            _limit_ctl("restart", "limit-viewer")
+            for _ in range(80):
+                if os.path.isfile("/opt/limit/data/.runtime-ready"):
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("Limit runtime not ready")
+            _limit_ctl("is-active", "--quiet", "limit-viewer")
+            _limit_ctl("is-enabled", "--quiet", "limit-viewer")
+        except Exception:
+            _pause_limit()
+            raise
+
 
 def _limit_on():
     """limit 总开关是否开启：存在暂停标记则关闭；否则以 limit-viewer 是否运行判定。
@@ -834,7 +868,7 @@ PANEL_HTML = r"""
   <div class="brand"><span class="logo"></span> admin</div>
   <div style="display:flex;align-items:center;gap:12px;">
     <button type="button" class="theme-btn" id="themeBtn" onclick="toggleTheme()" title="切换日夜主题">☾</button>
-    <span class="tag mono" title="版本">v1.1.2</span>
+    <span class="tag mono" title="版本">v1.1.3</span>
     <a class="logout-link" href="javascript:void(0)" onclick="openPwModal()">修改密码</a>
     <a class="logout-link" href="{{ url_for('panel.logout') }}">退出登录</a>
   </div>
@@ -2793,13 +2827,22 @@ def _ufw_reconcile():
     try:
         for (p, proto) in sorted(desired - tracked):
             subprocess.run(["ufw", "allow", "%d/%s" % (p, proto)],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15, check=True)
         for (p, proto) in sorted(tracked - desired):
             subprocess.run(["ufw", "delete", "allow", "%d/%s" % (p, proto)],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15, check=True)
     except Exception:
-        pass
+        app.logger.exception("UFW reconciliation failed")
+        return
+    finally:
+        if desired != tracked:
+            _request_firewall_save()
     _ufw_save_tracked(desired)
+
+
+def _request_firewall_save():
+    subprocess.run(["systemctl", "start", "--no-block", "hive-firewall-save.service"],
+                   timeout=5, check=True, capture_output=True)
 
 _def_panel_port = {"v": None}
 
@@ -2854,6 +2897,7 @@ def _ufw_run(args):
         raise RuntimeError("执行 ufw 失败：%s" % e)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or "").strip() or (r.stdout or "").strip() or "ufw 命令失败")
+    _request_firewall_save()
     return r.stdout or ""
 
 def _rule_protects_panel(to, panel_port):
@@ -4438,35 +4482,16 @@ def admin_delete(tid):
 @panel.route("/admin/limit_toggle", methods=["POST"])
 @login_required
 def admin_limit_toggle():
-    on = (request.form.get("on") == "1")
+    on = request.form.get("on") == "1"
     try:
-        if on:
-            try:
-                os.remove(LIMIT_PAUSED_FILE)
-            except Exception:
-                pass
-            for u in _limit_xray_units():
-                subprocess.run(["systemctl", "enable", "--now", u], timeout=25)
-            for u in _limit_hy2_units():
-                subprocess.run(["systemctl", "start", u], timeout=25)
-            subprocess.run(["systemctl", "enable", "--now", "limit-viewer"], timeout=25)
-            _limit_state_cache.update(t=0.0, on=True)
-            return jsonify({"ok": True, "msg": "limit 服务已开启"})
-        else:
-            try:
-                os.makedirs(os.path.dirname(LIMIT_PAUSED_FILE), exist_ok=True)
-                open(LIMIT_PAUSED_FILE, "w").write("1")
-            except Exception:
-                pass
-            subprocess.run(["systemctl", "disable", "--now", "limit-viewer"], timeout=25)
-            for u in _limit_hy2_units():
-                subprocess.run(["systemctl", "stop", u], timeout=25)
-            for u in _limit_xray_units():
-                subprocess.run(["systemctl", "disable", "--now", u], timeout=25)
-            _limit_state_cache.update(t=0.0, on=False)
-            return jsonify({"ok": True, "msg": "limit 服务已暂停"})
+        _limit_state_cache.update(t=0.0)
+        _switch_limit(on)
+        return jsonify(ok=True, msg="limit 服务已开启" if on else "limit 服务已暂停")
     except Exception as e:
-        return jsonify({"ok": False, "msg": "操作失败：%s" % e})
+        return jsonify(ok=False, msg="操作失败：%s" % e)
+    finally:
+        _limit_state_cache.update(t=0.0)
+
 
 @panel.route("/panel_ack_allowlist", methods=["POST"])
 @login_required

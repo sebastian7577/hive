@@ -22,6 +22,9 @@ panel_port
 *.bak.*
 *.bak-*
 
+# Local firewall test snapshot
+/fixture.json
+
 # Editors / OS
 .vscode/
 .idea/

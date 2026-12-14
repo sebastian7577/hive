@@ -257,13 +257,11 @@ def _migrate(ts):
 
 
 def load_tenants():
-    try:
-        d = json.load(open(TENANTS_PATH))
-        ts = d.get("tenants", []) if isinstance(d, dict) else d
-        if not isinstance(ts, list):
-            return []
-    except Exception:
-        return []
+    with open(TENANTS_PATH) as f:
+        d = json.load(f)
+    ts = d.get("tenants") if isinstance(d, dict) else d
+    if not isinstance(ts, list):
+        raise ValueError("invalid tenants file")
     return _migrate(ts)
 
 
@@ -394,11 +392,8 @@ def _ufw_set(s):
 def _redir_sync(ports):
     base = _base_port()
     if not base:
-        return
-    try:
-        ports = [int(x) for x in ports if x]
-    except Exception:
-        return
+        raise ApplyError("missing panel port")
+    ports = [int(x) for x in ports if x]
     _priv(op="iptables_redir", base=int(base), ports=ports)
 
 
@@ -636,13 +631,16 @@ def _collect_once():
     xuser = {}
     xin = {}
     for t in ts0:
+        if t.get('exhausted') or not t.get('enabled', True):
+            continue
         ap = t.get("api_port")
         if ap:
             srv = "127.0.0.1:%d" % int(ap)
             xuser.update(traffic_store.get_xray_user_map(srv))
             xin.update(traffic_store.get_xray_inbound_map(srv))
     hy2nodes = [{"id": _hy2_nid(t["id"], h["id"]), "listen": h.get("listen", "127.0.0.1:0"),
-                 "secret": h.get("secret", "")} for t in ts0 for h in t.get("hy2", [])]
+                 "secret": h.get("secret", "")} for t in ts0 if t.get("enabled", True) and not t.get("exhausted")
+                for h in t.get("hy2", []) if _on(h)]
     hy2u = traffic_store.get_hy2_users(hy2nodes)
 
     lk = open(LOCK_PATH, "w"); fcntl.flock(lk, fcntl.LOCK_EX)
@@ -724,25 +722,54 @@ def _collect_once():
         fcntl.flock(lk, fcntl.LOCK_UN); lk.close()
     except Exception:
         pass
-    try:
-        applied = open(XRAY_SIG).read().strip()
-    except Exception:
-        applied = ""
-    if _sig(ts) != applied:
-        with _lock():
-            current = load_tenants()
-            if _sig(current) != applied:
-                apply_all(current)
+    _recover_runtime()
 
 
-# Background loop: every 5s re-read the live counters, update per-tenant usage
-# and quota, and re-apply the config when the tenant signature changed.
+_next_check = 0.0
+
+
+def _recover_runtime():
+    global _next_check
+    if os.path.exists(BASE + "/.paused"):
+        return
+    with _lock():
+        ts = load_tenants()
+        try:
+            with open(XRAY_SIG) as f:
+                applied = f.read().strip()
+        except FileNotFoundError:
+            applied = ""
+        if _sig(ts) != applied or not _next_check:
+            apply_all(ts)
+        elif time.monotonic() >= _next_check:
+            _redir_sync([t.get("panel_port") for t in ts])
+            units = []
+            for t in ts:
+                if t.get("exhausted") or not t.get("enabled", True):
+                    continue
+                if t.get("api_port"):
+                    units.append(XRAY_UNIT % t["id"])
+                units.extend(HY2_UNIT % _hy2_nid(t["id"], h["id"])
+                             for h in t.get("hy2", []) if _on(h))
+            if any(_run(["systemctl", "is-active", "--quiet", u]).returncode for u in units):
+                apply_all(ts)
+        else:
+            return
+        if not _next_check:
+            with open(DATA_DIR + "/.runtime-ready", "w") as f:
+                f.write(str(os.getpid()))
+        _next_check = time.monotonic() + 60
+
+
 def _collector():
     while True:
         try:
+            # Restore listeners before contacting stats APIs that may still be down.
+            if not _next_check:
+                _recover_runtime()
             _collect_once()
         except Exception:
-            pass
+            app.logger.exception("Limit collection or recovery failed, retrying")
         time.sleep(5)
 
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Save validated Hive firewall snapshot
+After=hive-firewall.service
+ConditionPathExists=/run/hive-firewall.ready
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/hive/firewall.py save
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=45

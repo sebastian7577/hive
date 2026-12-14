@@ -1,4 +1,6 @@
 [Unit]
+ConditionPathExists=!/opt/limit/.paused
+After=hive-firewall.service
 Description=Limit Xray (tenant %i)
 Documentation=https://github.com/xtls
 After=network.target nss-lookup.target

@@ -8,6 +8,12 @@
 
 ---
 
+## v1.1.3
+
+Limit now stays paused across upgrades and restarts. When enabled, it restores tenant services and port redirects before collecting traffic, even if the configuration has not changed. Hive validates static IPv4 and IPv6 firewall snapshots in an isolated network and restores them at boot. Both panels display v1.1.3.
+
+Use systemd with both iptables and ip6tables and network namespace support. Hive checks for changes every minute and saves again on orderly shutdown. It keeps five validated snapshots. Power loss can discard unsaved changes. Avoid competing full-table restore jobs. Native nftables, container chains and other dynamic rules need their own managers.
+
 ## v1.1.2
 
 The Limit panel now applies explicit pause and resume requests, ignores repeated toggle requests and reports service failures. Node actions update the affected part of the page, and the quota and per-node traffic counters refresh together. Both panels display v1.1.2.
@@ -63,7 +69,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/sebastian7577/hive/main/inst
 
 ## Versions
 
-- **v1.0.9** — current: traffic accounting no longer loses per-user bytes when a VLESS user and a Hysteria2 user share the same name. Hysteria2 counters are now stored under `<name>_hy2`, so the two sources no longer overwrite each other (`dict.update` used to replace the xray value with the much smaller hy2 one, which is why several users' totals never grew). The user list merges both keys, and reset/delete now clear the `_hy2` entry as well.
+- **v1.1.3** — preserve the Limit pause state and restore tenant redirects and dual-stack firewall rules.
+- **v1.1.2** — deduplicate Limit actions, check service changes and refresh node rows.
+- **v1.1.1** — deduplicate user actions in the main panel and update VLESS users live.
+- **v1.0.9** — traffic accounting no longer loses per-user bytes when a VLESS user and a Hysteria2 user share the same name. Hysteria2 counters are now stored under `<name>_hy2`, so the two sources no longer overwrite each other (`dict.update` used to replace the xray value with the much smaller hy2 one, which is why several users' totals never grew). The user list merges both keys, and reset/delete now clear the `_hy2` entry as well.
 - **v1.0.8** — the ufw card gains a dedicated **Remark** column (the Source column no longer shows the inline `# comment`), and remarks are editable in place with ✓ / × (Enter saves, Esc cancels). ufw applies the change with `Rule updated`, so the rule keeps its number and the port never closes. Column widths were rebalanced (source sized for a full IPv6 address, remark 190px, action never wraps) and the panel widened from 1080px to 1320px.
 - **v1.0.7** — the deployer now syncs the forwarding (dokodemo) tunnels from `fwd.json` into the xray config before restarting, so a restart/update can no longer come up without the `fwd-*` inbounds bound (this is what made a post-restart relay tunnel fail to start).
 - **v1.0.6** — previous: a Hysteria2 node with no users bound no longer crash-loops. The generated node config always carries a usable `auth.userpass` block (hysteria rejects an empty one outright), and an enabled node with nobody bound to it is left stopped instead of being restarted forever by systemd — bind a user to it and the panel starts it. Existing nodes are untouched.
@@ -92,7 +101,7 @@ Without a version it installs/updates to the latest (`main`).
 
 - **Credentials are random and hashed.** The install generates a random username + password and stores only a salted **PBKDF2** hash in `/opt/xray-viewer/panel_auth.json` (0600) — never in the source. You can change the password from the panel.
 - **Panels are HTTPS** (self-signed cert; `Secure` cookie + HSTS). Traffic is not sent in clear text.
-- **The firewall is never reset.** The installer only *adds* rules: it always keeps the SSH port(s) it can detect (from `sshd_config` and the live session), and opens `443` plus the panel port. An explicit `--reset-firewall` is required to wipe ufw.
+- **Upgrades preserve the existing firewall policy.** Fresh installs allow detected SSH ports, port 443 and the panel port. Resetting ufw requires an explicit `--reset-firewall`.
 - **Hysteria2 is pinned and verified.** The binary is fetched from the official `apernet/hysteria` release and checked against a hard-coded SHA256.
 - **Tenant isolation**: each tenant runs its own **Xray process** (`limit-xray@<tenant>`) and its own Hysteria2 processes in systemd sandboxes; the tenant web process is non-root and can only touch its own units/ports through `limit-helper`.
 - **Sensitive files are not world-readable.** The main Xray config (REALITY private key, UUIDs) is `0640 root:xrayconf` and the main Hysteria2 certs `0640 root:hy2main`, so the tenant user cannot read the main node's secrets.

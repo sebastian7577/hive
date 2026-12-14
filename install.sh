@@ -23,6 +23,9 @@ fi
 
 if [ "$1" = "uninstall" ]; then
     echo -e "${YELLOW}[*] Uninstalling Hive...${NC}"
+    systemctl disable --now hive-firewall-save.timer hive-firewall.service || true
+    rm -f /etc/systemd/system/hive-firewall{,-save}.service /etc/systemd/system/hive-firewall-save.timer
+    rm -f /usr/local/libexec/hive/{firewall,limit-helper}.py /run/hive-firewall.ready
     systemctl disable --now xray-viewer xray hysteria-node@hy2-443 limit-viewer limit-xray limit-helper >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/{xray,xray-viewer,hysteria-node@,limit-viewer,limit-xray,limit-xray@,limit-hysteria@,limit-helper}.service
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -51,6 +54,7 @@ tar -xzf "$TMP/hive.tar.gz" -C "$TMP"
 SRC="$(find "$TMP" -maxdepth 1 -type d -name 'hive-*' | head -n1)"
 [ -n "$SRC" ] && [ -f "$SRC/deploy.sh" ] || { echo -e "${RED}Download/extract failed${NC}"; exit 1; }
 
+bash "$SRC/recovery/install.sh" --preflight
 if [ -f /opt/xray-viewer/app.py ]; then
     echo -e "${YELLOW}[*] Existing install found -> updating (your data is preserved)${NC}"
 else
@@ -62,6 +66,7 @@ bash "$SRC/deploy.sh"
 
 echo -e "${YELLOW}[*] [2/2] Limit multi-tenant panel${NC}"
 bash "$SRC/limit/deploy-limit.sh"
+bash "$SRC/recovery/install.sh"
 
 cat > /usr/local/bin/hive <<EOF
 #!/bin/bash

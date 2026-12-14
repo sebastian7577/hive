@@ -1,4 +1,6 @@
 [Unit]
+ConditionPathExists=!/opt/limit/.paused
+After=hive-firewall.service
 Description=Limit Hysteria2 Node (%i)
 After=network.target
 StartLimitIntervalSec=0

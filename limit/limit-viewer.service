@@ -1,4 +1,7 @@
 [Unit]
+ConditionPathExists=!/opt/limit/.paused
+Wants=limit-helper.service
+After=limit-helper.service hive-firewall.service
 Description=Limit Multi-Tenant Panel
 After=network.target
 StartLimitIntervalSec=0

@@ -1,0 +1,18 @@
+[Unit]
+Description=Hive static firewall recovery
+DefaultDependencies=no
+After=local-fs.target ufw.service netfilter-persistent.service nftables.service
+Before=network-pre.target network.target shutdown.target limit-helper.service xray-viewer.service xray.service fail2ban.service
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/hive/firewall.py boot
+ExecStop=/usr/bin/python3 -I /usr/local/libexec/hive/firewall.py save
+TimeoutStartSec=60
+TimeoutStopSec=45
+
+[Install]
+WantedBy=sysinit.target

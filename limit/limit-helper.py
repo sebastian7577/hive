@@ -8,7 +8,7 @@ iptables port-redirect chains — so the tenant web process never needs root.
 See README.md.
 """
 
-import json, os, re, socket, subprocess, threading
+import json, os, re, socket, subprocess, threading, ipaddress, sys
 
 SOCK = "/run/limit-helper.sock"
 SERVER_IP_FILE = "/opt/limit/server_ip"
@@ -52,29 +52,51 @@ def _base_port():
         return 0
 
 
+_nat_lock = threading.Lock()
+
+
 def _iptables_redir(base, ports):
-    ip = _server_ip()
-    _run(["iptables", "-t", "nat", "-N", "LIMITREDIR"])
-    _run(["iptables", "-t", "nat", "-F", "LIMITREDIR"])
-    if _run(["iptables", "-t", "nat", "-C", "PREROUTING", "-j", "LIMITREDIR"])[0] != 0:
-        _run(["iptables", "-t", "nat", "-I", "PREROUTING", "1", "-j", "LIMITREDIR"])
-    _run(["iptables", "-t", "nat", "-N", "LIMITREDIROUT"])
-    _run(["iptables", "-t", "nat", "-F", "LIMITREDIROUT"])
-    if _run(["iptables", "-t", "nat", "-C", "OUTPUT", "-j", "LIMITREDIROUT"])[0] != 0:
-        _run(["iptables", "-t", "nat", "-I", "OUTPUT", "1", "-j", "LIMITREDIROUT"])
-    for p in ports:
-        if p == base:
-            continue
-        _run(["iptables", "-t", "nat", "-A", "LIMITREDIR",
-              "-p", "tcp", "--dport", str(p), "-j", "REDIRECT", "--to-ports", str(base)])
-        if ip:
-            _run(["iptables", "-t", "nat", "-A", "LIMITREDIROUT",
-                  "-p", "tcp", "-d", ip, "--dport", str(p), "-j", "REDIRECT", "--to-ports", str(base)])
-    return 0, "ok", ""
+    # Only touch our two chains; do not flush the NAT table.
+    ports = sorted(set(ports) - {base})
+    ip = _server_ip() if ports else ''
+    if ip:
+        ip = str(ipaddress.IPv4Address(ip))
+    targets = [('PREROUTING', 'LIMITREDIR', ''),
+               ('OUTPUT', 'LIMITREDIROUT', (' -d '+ip+'/32') if ip else '')]
+
+    def changes():
+        current = subprocess.check_output(['iptables-save', '-t', 'nat'],
+                                          timeout=5, text=True).splitlines()
+        ops = []
+        for hook, chain, dest in targets:
+            jump = '-A '+hook+' -j '+chain
+            want = ['-A %s%s -p tcp -m tcp --dport %d -j REDIRECT --to-ports %d'
+                    % (chain, dest, p, base) for p in ports if dest or hook == 'PREROUTING']
+            have = [s for s in current if s.startswith('-A '+chain+' ')]
+            if have != want:
+                ops.extend([':'+chain+' - [0:0]', '-F '+chain, *want])
+            n = current.count(jump)
+            if n != int(bool(want)):
+                ops.extend(['-D '+jump[3:]] * n)
+                if want:
+                    ops.append('-I '+hook+' 1 -j '+chain)
+        return ops
+
+    with _nat_lock:
+        ops = changes()
+        if ops:
+            data = '\n'.join(['*nat', *ops, 'COMMIT', ''])
+            subprocess.run(['iptables-restore','-w','5','--noflush'], input=data,
+                           capture_output=True, timeout=10, text=True, check=True)
+            if changes():
+                raise RuntimeError('Limit NAT readback mismatch')
+    return 0, 'ok', ''
 
 
 def handle(req):
     op = req.get("op")
+    if os.path.exists("/opt/limit/.paused"):
+        raise ValueError("Limit paused")
     if op == "systemctl":
         action = req.get("action"); unit = req.get("unit", "")
         if action not in ("restart", "start", "stop", "enable", "disable"):
@@ -95,9 +117,10 @@ def handle(req):
         if proto not in ("tcp", "udp"):
             raise ValueError("bad proto")
         spec = "%d/%s" % (port, proto)
-        if action == "allow":
-            return _run(["ufw", "allow", spec])
-        return _run(["ufw", "delete", "allow", spec])
+        result = _run(["ufw"] + ([] if action == "allow" else ["delete"]) + ["allow", spec])
+        if not result[0]:
+            _run(["systemctl", "start", "--no-block", "hive-firewall-save.service"])
+        return result
     if op == "iptables_redir":
         base = int(req.get("base"))
         ports = [int(p) for p in (req.get("ports") or [])]
@@ -148,6 +171,10 @@ def main():
         pass
     os.chmod(SOCK, 0o660)
     s.listen(16)
+    notify = os.environ.get("NOTIFY_SOCKET")
+    if notify:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
+            ready.sendto(b"READY=1", notify.replace("@", "\0", 1) if notify.startswith("@") else notify)
     while True:
         try:
             conn, _ = s.accept()
@@ -157,5 +184,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["clear"]:
+        _iptables_redir(0, [])
+    else:
+        main()
 

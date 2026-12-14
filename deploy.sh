@@ -77,6 +77,8 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+KEEP_FW=0
+[ ! -f /opt/xray-viewer/app.py ] || KEEP_FW=1
 RESET_FW=0
 for a in "$@"; do [ "$a" = "--reset-firewall" ] && RESET_FW=1; done
 
@@ -660,6 +662,7 @@ if [ "$RESET_FW" -eq 1 ]; then
     echo -e "${YELLOW}[*] --reset-firewall given: resetting ufw to a clean state${NC}"
     ufw --force reset >/dev/null 2>&1 || true
 fi
+if [ "$KEEP_FW" = 0 ] || [ "$RESET_FW" = 1 ]; then
 # Never lock ourselves out: always allow the SSH port(s) actually in use (config + live session).
 SSH_PORTS="22"
 if [ -f /etc/ssh/sshd_config ]; then
@@ -678,6 +681,7 @@ ufw allow 443/udp >/dev/null 2>&1 || true
 ufw allow "${PANEL_PORT}/tcp" >/dev/null 2>&1 || true
 ufw --force enable >/dev/null 2>&1 || true
 echo -e "${YELLOW}[*] ufw: panel port ${PANEL_PORT}/tcp allowed (Anywhere); existing rules preserved${NC}"
+fi
 
 echo -e "${YELLOW}[*] Starting services...${NC}"
 systemctl daemon-reload
