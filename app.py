@@ -12,6 +12,7 @@ See README.md.
 """
 
 import json, os, functools, datetime, subprocess, uuid, shutil, secrets, sys, threading, time, re, hashlib, hmac, socket
+import ipaddress
 from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(__file__))
 from flask import Flask, Blueprint, request, session, redirect, url_for, render_template_string, jsonify
@@ -506,7 +507,10 @@ a { color: #2f6fed; text-decoration: none; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
 /* ufw 备注列：紧凑的行内输入框，聚焦后右侧浮出 ✓ / × */
-.fw-src-cell { white-space: nowrap; }
+#fw-body { overflow-x: auto; }
+.fw-table td:nth-child(2), .fw-src-cell { white-space: nowrap; }
+.fw-add button:disabled { opacity: .5; cursor: not-allowed; }
+.fw-add .hint { flex-basis: 100%; font-size: 12px; line-height: 1.6; }
 .fw-cmt-cell { padding: 8px 12px 8px 10px; }
 .fw-cmt-wrap { display: inline-flex; align-items: center; gap: 4px; width: 100%; max-width: 210px; }
 .fw-cmt-input {
@@ -868,7 +872,7 @@ PANEL_HTML = r"""
   <div class="brand"><span class="logo"></span> admin</div>
   <div style="display:flex;align-items:center;gap:12px;">
     <button type="button" class="theme-btn" id="themeBtn" onclick="toggleTheme()" title="切换日夜主题">☾</button>
-    <span class="tag mono" title="版本">v1.1.3</span>
+    <span class="tag mono" title="版本">v1.1.4</span>
     <a class="logout-link" href="javascript:void(0)" onclick="openPwModal()">修改密码</a>
     <a class="logout-link" href="{{ url_for('panel.logout') }}">退出登录</a>
   </div>
@@ -1160,17 +1164,17 @@ PANEL_HTML = r"""
     </div>
     <div class="fw-add" style="padding:14px 20px;border-top:1px solid #eceff2;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span style="font-size:12px;color:#8a929e;">放行</span>
-      <input type="number" id="fw-port" min="1" max="65535" placeholder="端口" autocomplete="off" style="width:120px;padding:7px 10px;border:1px solid #dfe3e8;border-radius:6px;">
+      <input type="text" inputmode="numeric" id="fw-port" aria-label="端口" placeholder="端口（可留空）" autocomplete="off" style="width:140px;padding:7px 10px;border:1px solid #dfe3e8;border-radius:6px;">
       <select id="fw-proto" style="padding:7px 10px;border:1px solid #dfe3e8;border-radius:6px;">
         <option value="tcp">tcp</option>
         <option value="udp">udp</option>
         <option value="both">tcp+udp</option>
       </select>
-      <button type="button" class="btn-sm" onclick="fwAllowPort()">+ 放行端口</button>
+      <button type="button" id="fw-public" class="btn-sm" onclick="fwAllowPort()">+ 放行端口</button>
       <span style="font-size:12px;color:#8a929e;">或</span>
-      <input type="text" id="fw-ip" placeholder="来源 IP" autocomplete="off" style="width:150px;padding:7px 10px;border:1px solid #dfe3e8;border-radius:6px;">
-      <button type="button" class="btn-sm" onclick="fwAllowIp()">+ 放行 IP→端口</button>
-      <span class="hint" style="margin-left:auto;font-size:11.5px;">删除会锁死当前 IP 的规则将被拒绝，面板端口由系统自动保护</span>
+      <input type="text" id="fw-ip" placeholder="来源 IP" aria-label="来源 IP" autocomplete="off" style="width:174px;padding:7px 10px;border:1px solid #dfe3e8;border-radius:6px;">
+      <button type="button" id="fw-source" class="btn-sm" onclick="fwAllowIp()">+ 放行 IP→端口</button>
+      <span class="hint">只填一个来源 IP，端口留空即放行 1–65535，默认 TCP + UDP。填写端口可单独放行。系统会保护当前 IP 的面板访问。</span>
     </div>
   </div>
 
@@ -1775,6 +1779,7 @@ function updatePanel(d){
   var wrap = document.querySelector('.wrap');
   if (wrap && src) {
     wrap.innerHTML = src.innerHTML;
+    fwSyncForm();
   }
   if (d.nodes) NODES = d.nodes;
   if (d.hy2) HY2 = d.hy2;
@@ -1843,7 +1848,25 @@ function ackAllowlist(){
     .then(function(){ if(b){ b.style.display='none'; } showToast('已记录。可在『防火墙』卡片中放行你的 IP 并删除 Anywhere 规则', false); })
     .catch(function(){ if(b){ b.style.display='none'; } });
 }
-var FW = { ip: '', port: 0, off: false };
+var FW = { ip: '', port: 0, off: false, busy: false, rows: {} };
+function fwSyncForm(){
+  if (!$('fw-ip')) return;
+  const hasIp = !!$('fw-ip').value.trim(), all = hasIp && $('fw-port').value === '';
+  const proto = $('fw-proto');
+  if (!hasIp && !$('fw-port').value) delete proto.dataset.chosen;
+  if (!proto.dataset.chosen) proto.value = all ? 'both' : 'tcp';
+  $('fw-public').disabled = FW.busy || !!$('fw-ip').value || !$('fw-port').value;
+  $('fw-source').disabled = FW.busy || !hasIp;
+  $('fw-source').textContent = all ? '+ 放行 IP 全端口' : '+ 放行 IP→端口';
+}
+// Other panel actions replace the entire card, so delegate to the document.
+document.addEventListener('input', function(e){
+  if (e.target.id === 'fw-ip' || e.target.id === 'fw-port') fwSyncForm();
+});
+document.addEventListener('change', function(e){
+  if (e.target.id === 'fw-proto') e.target.dataset.chosen = '1';
+});
+fwSyncForm();
 function fwEsc(s){
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1888,6 +1911,7 @@ document.addEventListener('click', function(e){
   if (val === orig) { wrap.classList.remove('editing'); return; }
   var fd = new FormData();
   fd.append('num', inp.dataset.num);
+  fd.append('rule_id', FW.rows[inp.dataset.num]);
   fd.append('comment', val);
   fetch(APIBASE + 'firewall/comment', { method: 'POST', credentials: 'same-origin', body: fd })
     .then(function(r){ return r.json(); })
@@ -1915,14 +1939,16 @@ document.addEventListener('keydown', function(e){
 });
 async function loadFirewall(){
   const box = $('fw-body');
+  if (!box) return;
   try {
     const r = await fetch(APIBASE + 'firewall/list', { method: 'POST' });
     const d = await r.json();
-    if (!d.ok) { box.innerHTML = '<div class="empty-state">读取失败：' + d.msg + '</div>'; return; }
+    if (!d.ok) { box.innerHTML = '<div class="empty-state">读取失败：' + fwEsc(d.msg) + '</div>'; return; }
     FW.ip = d.current_ip || ''; FW.port = d.panel_port || 0; FW.off = d.ufw_off;
     setT('fw-count', FW.off ? '' : (d.rules || []).length);
     if (FW.off) { box.innerHTML = '<div class="empty-state">未检测到 ufw，防火墙管理不可用</div>'; return; }
     var rules = d.rules || [];
+    FW.rows = {};
     var html = '<div style="padding:10px 20px;font-size:12px;color:#8a929e;border-bottom:1px solid #f2f4f6;">' +
       '当前访问 IP：<b class="mono">' + FW.ip + '</b> · 面板端口：<b>' + FW.port + '</b>' +
       '</div>';
@@ -1930,15 +1956,16 @@ async function loadFirewall(){
     else {
       html += '<table class="fw-table"><tr>' +
         '<th style="width:52px;">#</th>' +
-        '<th style="width:150px;">端口/协议</th>' +
+        '<th style="width:168px;">端口/协议</th>' +
         '<th style="width:92px;">动作</th>' +
         '<th style="width:330px;">来源</th>' +
         '<th style="width:190px;">备注</th>' +
         '<th style="width:76px;">操作</th>' +
         '</tr>';
       rules.forEach(function(r){
-        var mine = FW.ip && r.from && r.from.indexOf(FW.ip) !== -1;
-        var to = fwEsc(r.to), from = fwEsc(r.from);
+        FW.rows[r.num] = r.rule_id;
+        var mine = FW.ip && r.from === FW.ip;
+        var to = fwEsc(r.to).replace(/^(\d+):(\d+)(?=\/| |$)/, '$1–$2'), from = fwEsc(r.from);
         var v6 = to.indexOf('(v6)') !== -1;
         var cmt = r.comment || '';
         var cmtCell = v6
@@ -1951,7 +1978,7 @@ async function loadFirewall(){
                 '<button type="button" class="fw-cmt-cancel" title="取消">&#215;</button>' +
               '</span>' +
             '</span>';
-        html += '<tr><td>' + r.num + '</td><td class="mono">' + to + '</td><td>' + r.action + (r.action === 'ALLOW' ? ' IN' : '') + '</td>' +
+        html += '<tr><td>' + r.num + '</td><td class="mono">' + to + '</td><td>' + fwEsc(r.action + ' ' + r.direction) + '</td>' +
           '<td class="mono fw-src-cell">' + from + (mine ? ' <span class="tag-hy2">当前IP</span>' : '') + '</td>' +
           '<td class="fw-cmt-cell">' + cmtCell + '</td>' +
           '<td><button type="button" class="btn-sm-danger" onclick="fwDelete(' + r.num + ')">删除</button></td></tr>';
@@ -1962,17 +1989,25 @@ async function loadFirewall(){
   } catch (e) { box.innerHTML = '<div class="empty-state">读取失败：' + e + '</div>'; }
 }
 function fwPost(path, body, okMsg){
+  if (FW.busy) return;
+  FW.busy = true;
+  fwSyncForm();
   fetch(APIBASE + path, { method: 'POST', credentials: 'same-origin', body: body })
     .then(function(r){ return r.json(); })
     .then(function(d){
-      if (d && d.ok) { showToast(okMsg, true); loadFirewall(); }
+      if (d && d.ok) { showToast(okMsg, false); return loadFirewall(); }
       else { showToastErr((d && d.msg) || '操作失败'); }
     })
-    .catch(function(){ showToastErr('连接失败，请重试'); });
+    .catch(function(){ showToastErr('连接失败，请刷新规则后重试'); })
+    .finally(function(){ FW.busy = false; fwSyncForm(); });
+}
+function fwValidPort(p){
+  return /^[0-9]{1,5}$/.test(p) && Number(p) >= 1 && Number(p) <= 65535;
 }
 function fwAllowPort(){
   const p = $('fw-port').value;
-  if (!p || !(Number(p) >= 1 && Number(p) <= 65535)) { showToastErr('请填写 1-65535 的端口'); return; }
+  if ($('fw-ip').value) { showToastErr('已填来源 IP，请使用右侧的放行 IP 按钮'); return; }
+  if (!fwValidPort(p)) { showToastErr('请填写 1–65535 的整数端口'); return; }
   const fd = new FormData();
   fd.append('port', p); fd.append('proto', $('fw-proto').value);
   fwPost('firewall/allow', fd, '端口已放行');
@@ -1980,10 +2015,16 @@ function fwAllowPort(){
 function fwAllowIp(){
   const ip = $('fw-ip').value.trim(), p = $('fw-port').value;
   if (!ip) { showToastErr('请填写来源 IP'); return; }
-  if (!p || !(Number(p) >= 1 && Number(p) <= 65535)) { showToastErr('请填写 1-65535 的端口'); return; }
+  if (p && !fwValidPort(p)) { showToastErr('请填写 1–65535 的整数端口或留空'); return; }
+  const proto = $('fw-proto').value, label = proto === 'both' ? 'TCP + UDP' : proto.toUpperCase();
   const fd = new FormData();
-  fd.append('port', p); fd.append('proto', $('fw-proto').value); fd.append('ip', ip);
-  fwPost('firewall/allow', fd, '已放行 ' + ip + ' → 端口 ' + p);
+  if (!p) {
+    if (!/^[0-9a-f:.]+$/i.test(ip)) { showToastErr('请填写单个 IPv4 或 IPv6 地址'); return; }
+    if (!confirm('允许 ' + ip + ' 访问全部端口 1–65535（' + label + '）？\n这也会覆盖所选协议下的管理端口，请确认来源 IP 可信。')) return;
+    fd.append('all_ports', '1');
+  }
+  fd.append('port', p); fd.append('proto', proto); fd.append('ip', ip);
+  fwPost('firewall/allow', fd, '已放行 ' + ip + ' → ' + (p || '1–65535') + '（' + label + '）');
 }
 function allowMyIp(){
   if (!FW.port) { loadFirewall(); return; }
@@ -1996,6 +2037,7 @@ function fwDelete(n){
   if (!confirm('确定删除 ufw 规则 #' + n + '？\n若删除后当前 IP 将无法访问面板，操作会被系统拒绝。')) return;
   const fd = new FormData();
   fd.append('num', n);
+  fd.append('rule_id', FW.rows[n]);
   fwPost('firewall/delete', fd, '规则已删除');
 }
 if (typeof INIT_FLASH !== 'undefined' && INIT_FLASH) {
@@ -2770,6 +2812,16 @@ def save_fwd_rules(rules):
 
 UFW_TRACK_PATH = "/opt/xray-viewer/ufw_ports.json"
 
+def _serialize_ufw(fn):
+    """Keep rule numbers stable across panel changes and node reconciliation."""
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        import fcntl
+        with open(UFW_TRACK_PATH + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return fn(*args, **kwargs)
+    return locked
+
 def _ufw_tracked():
     try:
         with open(UFW_TRACK_PATH) as f:
@@ -2815,6 +2867,7 @@ def _ufw_desired():
             d.add((int(n["port"]), "udp"))
     return d
 
+@_serialize_ufw
 def _ufw_reconcile():
     """把 ufw 对账到当前节点集合：缺的补、多的删（按 (port,proto)）。暂停不影响，故不改规则。"""
     if not shutil.which("ufw"):
@@ -2863,17 +2916,19 @@ def _panel_port():
     _def_panel_port["v"] = 14325
     return _def_panel_port["v"]
 
-def _ufw_rules_list():
+def _ufw_rules_list(require_active=False):
     """解析 `ufw status numbered` 输出。无 ufw 返回 None；失败抛异常。"""
     if not shutil.which("ufw"):
         return None
     try:
         r = subprocess.run(["ufw", "status", "numbered"], capture_output=True,
-                           text=True, timeout=20)
+                           text=True, timeout=20, env=dict(os.environ, LC_ALL="C.UTF-8"))
     except Exception as e:
         raise RuntimeError("读取 ufw 规则失败：%s" % e)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or "").strip() or "ufw status 失败")
+    if require_active and not re.search(r"^Status: active\s*$", r.stdout, re.M):
+        raise RuntimeError("ufw 未启用，未放行端口")
     rules = []
     for line in (r.stdout or "").splitlines():
         m = re.match(r"^\s*\[\s*(\d+)\]\s+(.+?)\s+(\S+)\s+(IN|OUT)\s+(.+?)\s*$", line)
@@ -2885,11 +2940,13 @@ def _ufw_rules_list():
         mc = re.match(r"^(.*?)\s+#\s*(.*)$", src)
         if mc:
             src, comment = mc.group(1).strip(), mc.group(2).strip()
-        rules.append({"num": int(num), "to": to, "action": action,
-                      "direction": direction, "from": src, "comment": comment})
+        rule = {"num": int(num), "to": to, "action": action,
+                "direction": direction, "from": src, "comment": comment}
+        rule["rule_id"] = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()[:24]
+        rules.append(rule)
     return rules
 
-def _ufw_run(args):
+def _ufw_run(args, save=True):
     """执行 ufw 子命令，非零退出抛异常。"""
     try:
         r = subprocess.run(["ufw"] + args, capture_output=True, text=True, timeout=30)
@@ -2897,30 +2954,81 @@ def _ufw_run(args):
         raise RuntimeError("执行 ufw 失败：%s" % e)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or "").strip() or (r.stdout or "").strip() or "ufw 命令失败")
-    _request_firewall_save()
+    if save:
+        _request_firewall_save()
     return r.stdout or ""
 
-def _rule_protects_panel(to, panel_port):
-    parts = (to or "").split("/")
-    if not parts or parts[0] != str(panel_port):
-        return False
-    if len(parts) == 1:
-        return True
-    return parts[1] == "tcp"
+def _single_source(raw):
+    try:
+        addr = ipaddress.ip_address(raw)
+        if (addr.is_unspecified or addr.is_multicast or "%" in raw or
+                getattr(addr, "ipv4_mapped", None) or str(addr) == "255.255.255.255"):
+            raise ValueError
+        return str(addr)
+    except ValueError:
+        raise RuntimeError("全端口仅允许单个 IPv4 或 IPv6 地址，不能使用网段或任意来源")
 
-def _panel_rule_covers(rule, ip, panel_port):
-    """该 ALLOW 规则是否覆盖指定 IP 访问面板端口。"""
-    if (rule.get("action") or "").upper() != "ALLOW":
+def _ufw_allow_range(ip, protocols):
+    """One source-bound range per protocol. Never track these as node ports."""
+    before = _ufw_rules_list(require_active=True)
+    if before is None:
+        raise RuntimeError("未检测到 ufw")
+    def matches(rules, proto):
+        return [r for r in rules if r["direction"] == "IN" and r["from"] == ip
+                and r["to"] == "1:65535/" + proto]
+    pending = []
+    for proto in protocols:
+        existing = matches(before, proto)
+        if any(r["action"] != "ALLOW" for r in existing):
+            raise RuntimeError("该来源已有冲突的全端口规则，请先检查")
+        if not existing:
+            pending.append(["allow", "from", ip, "to", "any", "port", "1:65535", "proto", proto])
+    if not pending:
+        return
+    attempted = []
+    try:
+        for args in pending:
+            attempted.append(args)
+            _ufw_run(args, save=False)
+        after = _ufw_rules_list(require_active=True)
+        for proto in protocols:
+            if not any(r["action"] == "ALLOW" for r in matches(after, proto)):
+                raise RuntimeError("未能核实 %s 规则" % proto)
+        _request_firewall_save()
+    except Exception as exc:
+        # A timeout can happen after ufw committed. Only undo previously absent tuples.
+        try:
+            current = _ufw_rules_list(require_active=True)
+            for args in reversed(attempted):
+                if any(r["action"] == "ALLOW" for r in matches(current, args[-1])):
+                    _ufw_run(["--force", "delete"] + args, save=False)
+            _request_firewall_save()
+        except Exception as rollback:
+            raise RuntimeError("操作失败，回滚或保存未确认，请立即核对 %s 的规则：%s" % (ip, rollback)) from exc
+        raise
+
+_UFW_PORT = re.compile(r"([0-9]{1,5})(?::([0-9]{1,5}))?(?:/(tcp|udp))?(?: \(v6\))?")
+
+def _rule_protects_panel(to, panel_port):
+    m = _UFW_PORT.fullmatch(to or "")
+    if not m or m[3] == "udp":
         return False
-    if not _rule_protects_panel(rule.get("to", ""), panel_port):
+    return 1 <= int(m[1]) <= int(panel_port) <= int(m[2] or m[1]) <= 65535
+
+def _panel_rule_matches(rule, ip, panel_port):
+    if rule.get("direction", "IN") != "IN":
+        return False
+    to = rule.get("to", "")
+    if to not in ("Anywhere", "Anywhere (v6)") and not _rule_protects_panel(to, panel_port):
         return False
     src = (rule.get("from") or "").strip()
-    is_v6 = ":" in ip
-    if src == "Anywhere (v6)" or src.startswith("Anywhere (v6) "):
-        return is_v6
-    if src == "Anywhere" or src.startswith("Anywhere "):
-        return not is_v6
-    return src == ip or src.startswith(ip + " ")
+    try:
+        client = ipaddress.ip_address(ip)
+        if src in ("Anywhere", "Anywhere (v6)"):
+            return (client.version == 6) == ("(v6)" in src or "(v6)" in to)
+        return client in ipaddress.ip_network(src, strict=False)
+    except ValueError:
+        return False
 
 def _panel_access_after_delete(current_ip, panel_port, rules, delete_num):
     """模拟删除编号为 delete_num 的规则后，当前 IP 是否仍能访问面板。
@@ -2928,13 +3036,13 @@ def _panel_access_after_delete(current_ip, panel_port, rules, delete_num):
     删除无关规则（如其它端口的 v6 镜像、未覆盖当前 IP 的规则）始终允许。"""
     ip = (current_ip or "").strip()
     target = next((r for r in rules if r.get("num") == delete_num), None)
-    if target is None or not _panel_rule_covers(target, ip, panel_port):
+    if target is None or target["action"] != "ALLOW" or not _panel_rule_matches(target, ip, panel_port):
         return True
     for r in rules:
         if r.get("num") == delete_num:
             continue
-        if _panel_rule_covers(r, ip, panel_port):
-            return True
+        if _panel_rule_matches(r, ip, panel_port):
+            return r["action"] == "ALLOW"
     return False
 
 def _fwd_tag(rule_id, proto):
@@ -4027,38 +4135,43 @@ def firewall_list():
 
 @panel.route("/firewall/allow", methods=["POST"])
 @login_required
+@_serialize_ufw
 def firewall_allow():
     try:
-        port = (request.form.get("port") or "").strip()
-        proto = (request.form.get("proto") or "tcp").strip().lower()
+        if any(len(request.form.getlist(k)) > 1 for k in ("port", "ip", "proto", "all_ports")):
+            raise RuntimeError("请勿重复提交同一字段")
+        port = request.form.get("port")
+        proto = request.form.get("proto", "both" if port == "" else "tcp").strip().lower()
         ip = (request.form.get("ip") or "").strip()
-        if not port:
-            raise RuntimeError("请填写端口")
-        port = int(port)
-        if not 1 <= port <= 65535:
-            raise RuntimeError("端口必须在 1-65535")
-        args = ["allow"]
-        if ip:
-            if proto not in ("tcp", "udp", "both"):
-                proto = "tcp"
-            if proto == "both":
-                for pr in ("tcp", "udp"):
-                    _ufw_run(["allow", "from", ip, "to", "any", "port", str(port), "proto", pr])
-                return jsonify({"ok": True, "msg": "已放行 %s → 端口 %s (tcp+udp)" % (ip, port)})
-            args += ["from", ip, "to", "any", "port", str(port), "proto", proto]
+        if proto not in ("tcp", "udp", "both"):
+            raise RuntimeError("请选择 TCP、UDP 或 TCP + UDP")
+        protocols = ("tcp", "udp") if proto == "both" else (proto,)
+        if port == "" and request.form.get("all_ports") == "1":
+            ip = _single_source(ip)
+            _ufw_allow_range(ip, protocols)
+            port = "1–65535"
         else:
-            if proto == "both":
-                for pr in ("tcp", "udp"):
-                    _ufw_run(["allow", "%d/%s" % (port, pr)])
-                return jsonify({"ok": True, "msg": "已放行端口 %s (tcp+udp)" % port})
-            args.append("%d/%s" % (port, proto))
-        _ufw_run(args)
-        return jsonify({"ok": True, "msg": "已放行 %s" % ("%s → %s/%s" % (ip, port, proto) if ip else "端口 %s" % port)})
+            if "all_ports" in request.form or not re.fullmatch(r"[0-9]{1,5}", port or "") or not 1 <= int(port) <= 65535:
+                raise RuntimeError("请填写 1–65535 的整数端口，或指定单个 IP 并确认放行所有端口")
+            port = str(int(port))
+            for pr in protocols:
+                if ip:
+                    _ufw_run(["allow", "from", ip, "to", "any", "port", port, "proto", pr])
+                else:
+                    _ufw_run(["allow", port + "/" + pr])
+        return jsonify(ok=True, msg="已放行 %s%s/%s" % (ip + " → " if ip else "端口 ", port, "+".join(protocols)))
     except Exception as e:
         return jsonify({"ok": False, "msg": "添加规则失败：%s" % e})
 
+def _selected_rule(rules, num):
+    target = next((r for r in rules if r["num"] == num), None)
+    if not target or request.form.get("rule_id") != target["rule_id"]:
+        raise RuntimeError("规则已变化，请刷新防火墙后重试")
+    return target
+
 @panel.route("/firewall/delete", methods=["POST"])
 @login_required
+@_serialize_ufw
 def firewall_delete():
     try:
         num = (request.form.get("num") or "").strip()
@@ -4068,8 +4181,7 @@ def firewall_delete():
         rules = _ufw_rules_list()
         if rules is None:
             raise RuntimeError("未检测到 ufw")
-        if not any(r.get("num") == num for r in rules):
-            raise RuntimeError("未找到编号 %d 的规则" % num)
+        _selected_rule(rules, num)
         current_ip = request.remote_addr or ""
         panel_port = _panel_port()
         if not _panel_access_after_delete(current_ip, panel_port, rules, num):
@@ -4083,6 +4195,7 @@ def firewall_delete():
 
 @panel.route("/firewall/comment", methods=["POST"])
 @login_required
+@_serialize_ufw
 def firewall_comment():
     """修改规则备注。ufw 对「端口/协议/来源」相同的规则执行 "Rule updated"，
     会原地替换 comment（v4/v6 一起），因此不会出现端口空窗，也不需要删旧规则。"""
@@ -4097,20 +4210,17 @@ def firewall_comment():
         rules = _ufw_rules_list()
         if rules is None:
             raise RuntimeError("未检测到 ufw")
-        target = next((r for r in rules if r.get("num") == num), None)
-        if target is None:
-            raise RuntimeError("未找到编号 %d 的规则" % num)
+        target = _selected_rule(rules, num)
         if (target.get("action") or "").upper() != "ALLOW" or target.get("direction") != "IN":
             raise RuntimeError("只能给入站 ALLOW 规则添加备注")
         to = target.get("to") or ""
         src = target.get("from") or ""
         if "(v6)" in to:
             raise RuntimeError("v6 镜像规则不支持备注，请修改对应的 v4 规则")
-        parts = to.split("/")
-        port = parts[0].strip()
-        proto = parts[1].strip() if len(parts) > 1 else ""
-        if not port.isdigit():
+        match = _UFW_PORT.fullmatch(to)
+        if not match:
             raise RuntimeError("该规则不是端口规则，暂不支持备注")
+        port, proto = to.split("/", 1)[0], match[3]
         if comment == (target.get("comment") or ""):
             return jsonify({"ok": True, "msg": "备注未变化"})
 

@@ -2,25 +2,11 @@
 
 > **One server, many isolated tenants.** A multi-tenant Xray (VLESS/REALITY) + Hysteria2 panel with a built-in reseller sub-panel, per-tenant traffic quotas, and process-level isolation.
 
-> **Hive** — a young but working project. The core (multi-tenant isolation, per-tenant quotas, VLESS/REALITY + Hysteria2) is solid and runs in production; some rough edges remain. Feedback, issues and pull requests are welcome.
-
 [中文说明](README.zh-CN.md)
 
 ---
 
-## v1.1.3
-
-Limit now stays paused across upgrades and restarts. When enabled, it restores tenant services and port redirects before collecting traffic, even if the configuration has not changed. Hive validates static IPv4 and IPv6 firewall snapshots in an isolated network and restores them at boot. Both panels display v1.1.3.
-
-Use systemd with both iptables and ip6tables and network namespace support. Hive checks for changes every minute and saves again on orderly shutdown. It keeps five validated snapshots. Power loss can discard unsaved changes. Avoid competing full-table restore jobs. Native nftables, container chains and other dynamic rules need their own managers.
-
-## v1.1.2
-
-The Limit panel now applies explicit pause and resume requests, ignores repeated toggle requests and reports service failures. Node actions update the affected part of the page, and the quota and per-node traffic counters refresh together. Both panels display v1.1.2.
-
-## v1.1.1
-
-Adding, pausing, resuming and deleting users updates VLESS through the local Xray API and verifies the live user list. The panel refreshes the affected row and ignores repeated submissions with the same request ID. Existing installations of the earlier v1.1.1 build should run the updater again.
+[Versions](#versions) · [Install and upgrade](#install)
 
 ## Why Hive
 
@@ -43,6 +29,7 @@ General-purpose panels (3x-ui, Marzban) are **single-admin** or **shared-core mu
 - **Sensible defaults — fewer choices.** Most node options are pre-set to high-reliability values: VLESS is always REALITY + TCP with auto-generated keys and a randomised SNI/dest; Hysteria2 uses a self-signed cert with a randomised SNI; ports are auto-picked and forwarding is TCP+UDP. In practice you just name the node — nothing else to tune, so a working node takes seconds.
 - **One port, two protocols.** A VLESS node supports **both TCP and UDP** (it only *carries* UDP when needed) while Hysteria2 is UDP-only — so a VLESS node and a Hysteria2 node can share the **same port number**, and the panel does not flag it as a conflict.
 - **Firewall, kept in sync for you.** Node ports are opened and reconciled automatically, per protocol — VLESS on `tcp+udp`, Hysteria2 on `udp`, forwarding on `tcp+udp` — over **IPv4 and IPv6**. Adding or removing a node only changes what is still needed, and pausing never touches the firewall.
+- **Allow ports for one IP.** Enter a single IPv4 or IPv6 address in the main panel’s firewall card. Leave the port blank and confirm to allow `1–65535`. By default the card shows one range for TCP and one for UDP. You can also select one protocol or specify a single port. Each rule has its own remark and delete button.
 - **Adjust a tenant's quota** from the main panel's limit card: lower it below the usage to stop a tenant instantly, raise it back to resume.
 
 ## Install
@@ -69,13 +56,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/sebastian7577/hive/main/inst
 
 ## Versions
 
+- **v1.1.4** — allow all ports for a single IP and display one range per protocol. Adding the same rule preserves its remark. The panel asks you to refresh if a rule number changes before editing or deleting it.
 - **v1.1.3** — preserve the Limit pause state and restore tenant redirects and dual-stack firewall rules.
 - **v1.1.2** — deduplicate Limit actions, check service changes and refresh node rows.
 - **v1.1.1** — deduplicate user actions in the main panel and update VLESS users live.
+- **v1.1.0** — ensure saved configuration changes take effect and show node remarks on user binding labels.
 - **v1.0.9** — traffic accounting no longer loses per-user bytes when a VLESS user and a Hysteria2 user share the same name. Hysteria2 counters are now stored under `<name>_hy2`, so the two sources no longer overwrite each other (`dict.update` used to replace the xray value with the much smaller hy2 one, which is why several users' totals never grew). The user list merges both keys, and reset/delete now clear the `_hy2` entry as well.
 - **v1.0.8** — the ufw card gains a dedicated **Remark** column (the Source column no longer shows the inline `# comment`), and remarks are editable in place with ✓ / × (Enter saves, Esc cancels). ufw applies the change with `Rule updated`, so the rule keeps its number and the port never closes. Column widths were rebalanced (source sized for a full IPv6 address, remark 190px, action never wraps) and the panel widened from 1080px to 1320px.
 - **v1.0.7** — the deployer now syncs the forwarding (dokodemo) tunnels from `fwd.json` into the xray config before restarting, so a restart/update can no longer come up without the `fwd-*` inbounds bound (this is what made a post-restart relay tunnel fail to start).
-- **v1.0.6** — previous: a Hysteria2 node with no users bound no longer crash-loops. The generated node config always carries a usable `auth.userpass` block (hysteria rejects an empty one outright), and an enabled node with nobody bound to it is left stopped instead of being restarted forever by systemd — bind a user to it and the panel starts it. Existing nodes are untouched.
+- **v1.0.6** — a Hysteria2 node with no users bound no longer crash-loops. The generated node config always carries a usable `auth.userpass` block (hysteria rejects an empty one outright), and an enabled node with nobody bound to it is left stopped instead of being restarted forever by systemd — bind a user to it and the panel starts it. Existing nodes are untouched.
 - **v1.0.5** — the masquerade / REALITY / Hysteria2 SNI pool is now **50 vetted targets**, each verified to serve TLS 1.3 + HTTP/2 and none of them blocked in mainland China (the old list still contained google/apple/wikipedia/netflix-style entries); fixed **xray failing on first start** (`open /usr/local/etc/xray/config.json: permission denied`) by keeping `/usr/local/etc/xray` traversable for the unprivileged `nobody` user the service runs as. Existing installs keep their current SNI and keys — the pool only affects new installs and newly created nodes.
 - **v1.0.4** — forwarding rules get a random id (letters+digits) so their traffic counters no longer carry over across delete/re-add; deleting a forwarding rule now clears its counter.
 - **v1.0.3** — fix — the "adjust quota" dialog's Cancel button now closes it.
@@ -102,6 +91,8 @@ Without a version it installs/updates to the latest (`main`).
 - **Credentials are random and hashed.** The install generates a random username + password and stores only a salted **PBKDF2** hash in `/opt/xray-viewer/panel_auth.json` (0600) — never in the source. You can change the password from the panel.
 - **Panels are HTTPS** (self-signed cert; `Secure` cookie + HSTS). Traffic is not sent in clear text.
 - **Upgrades preserve the existing firewall policy.** Fresh installs allow detected SSH ports, port 443 and the panel port. Resetting ufw requires an explicit `--reset-firewall`.
+- **Allow all ports only for trusted IPs.** The range includes management ports such as SSH and the panel. This mode rejects subnets and wildcard sources. UFW controls only the host firewall. Provider security groups and service listeners still apply.
+- **Firewall recovery.** Hive checks static IPv4 and IPv6 rules every minute, validates snapshots in an isolated network and keeps the last five. It saves again on orderly shutdown and restores at boot. Power loss can discard unsaved changes. Avoid competing full-table restore jobs. Native nftables, container chains and other dynamic rules need their own managers.
 - **Hysteria2 is pinned and verified.** The binary is fetched from the official `apernet/hysteria` release and checked against a hard-coded SHA256.
 - **Tenant isolation**: each tenant runs its own **Xray process** (`limit-xray@<tenant>`) and its own Hysteria2 processes in systemd sandboxes; the tenant web process is non-root and can only touch its own units/ports through `limit-helper`.
 - **Sensitive files are not world-readable.** The main Xray config (REALITY private key, UUIDs) is `0640 root:xrayconf` and the main Hysteria2 certs `0640 root:hy2main`, so the tenant user cannot read the main node's secrets.
@@ -151,6 +142,7 @@ The generated **share links / QR codes / Clash-YAML use the public IPv4 address*
 ## Requirements
 
 - Debian/Ubuntu, root, systemd.
+- Both `iptables` and `ip6tables` with network namespace support. The firewall card requires an active UFW firewall.
 - Python 3 + gunicorn + flask (installed by the script).
 - Xray-core and Hysteria2 (installed by the script).
 
